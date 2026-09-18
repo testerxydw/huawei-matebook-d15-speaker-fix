@@ -5,7 +5,11 @@ Wants=pipewire.service pipewire-pulse.service sound.target
 
 [Service]
 Type=simple
-# 注意：/usr/local/bin 位于 OSTree 只读层，实际部署路径为 /opt（可写 overlay）
+# 部署路径说明：`/usr` 是 OSTree 只读 overlay，但本机 `/usr/local` 是**独立可写挂载**
+# （`/dev/nvme0n1p3 on /usr/local type ext4 (rw)`），故脚本实际装到 `/usr/local/bin/`。
+# 旧注释曾误写"实际部署路径为 /opt"——那是把 `/usr` 的整体只读**错误推广**到了 `/usr/local`；
+# 本机 `/opt/huawei-speaker-mute.sh` 并不存在，运行进程即 `/usr/local/bin/huawei-speaker-mute.sh`。
+# install.sh 仅在 `/usr/local/bin` 不可写时才回退 `/opt`，并用整行替换 `^ExecStart=.*` 填入实际路径。
 ExecStart=/usr/local/bin/huawei-speaker-mute.sh
 Restart=on-failure
 RestartSec=2

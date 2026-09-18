@@ -7,7 +7,7 @@
 ## 1. 原理与问题
 
 - **扬声器**由 `HWSP0001` 功放驱动（I2C 总线运行时自动探测，本机为 `i2c-3`，地址 `0x58`/`0x5B`）；**耳机**走 `ES8336` 编解码器独立路径，二者互不依赖。
-- `HWSP0001` 没有 Linux 驱动：功放开机处于静音默认态，需通过 I2C 回放一组“使能”寄存器（`reinit_amp`）才能出声。
+- `HWSP0001` 没有 Linux 驱动：功放开机处于静音默认态，需通过 I2C 恢复出声（⚠️ **当前脚本仅写软静音寄存器 `0x01=0x69` 即可出声**；旧的 `reinit_amp` 使能寄存器回放**未实装**，见 §2 校正）。
 - 功放提供**软静音寄存器 `0x01`**：
   - 写 `0x00` → **仅静音扬声器**，耳机照常响（已实测验证）；
   - 写 `0x69` → 恢复扬声器。
@@ -23,6 +23,11 @@
 
 ## 2. 具体修复项
 
+> ⚠️ **文档校正（2026-09-18）— 下列机制"已废弃 / 未实装"，请勿再尝试：**
+> 本节及后文提到的 `health_check`（功放寄存器级自愈）、`reinit_amp`（功放使能寄存器回放）、`unplug_volume_guard`（防爆音音量保护）、`notify_jack_dead`（jack 死亡告警）、防死亡 debounce、IRQ 停滞检测 —— **均已从当前脚本移除、不再实装**。
+> **原因（用户多次实测）**：这些机制会**增加脚本与内核 DAPM / codec 驱动的交互频率与时序竞争，显著提高 jack 卡死概率**；移除后 jack 卡死变得很少、可忽略。
+> **本段仅作历史记录保留，禁止据此重新实现。** 当前脚本实际功能以 `huawei-speaker-mute.sh` 与 `doc/AUDIO_SILENCE_ANALYSIS.zh-CN.md` 为准。
+
 脚本 `huawei-speaker-mute.sh` 在运行期完成以下工作（均为用户空间逻辑）：
 
 - **DMI 自动判定 GPIO 策略**（`detect_dmi_gpio_needed`）：按 `product_name` 判断 `NEEDS_GPIO`。`BoF*` → `0`（不碰 GPIO）；`BOD*`/`BOH*` → `1`（用户态拉 GPIO 供电）。可用环境变量 `NEEDS_GPIO` 覆盖。
@@ -32,9 +37,9 @@
   3. 兜底：每 2 秒纯轮询 ALSA 控件。
 - **软静音寄存器切换**（`set_amp`）：
   - 插入耳机（`val=0`）→ 写 `0x01=0x00`，只静音扬声器、耳机不受影响；
-  - 拔掉耳机（`val=1`）→ 拉起 GPIO 供电（仅 `NEEDS_GPIO=1`）+ `reinit_amp()` 回放使能寄存器（`0x01=0x69` 及初始化序列），并触发 `unplug_volume_guard` 先把音量清零防爆音。
-- **`reinit_amp()` 带读回验证与重试**：写入后回读 `0x01` 寄存器确认生效，失败自动重试（最多 3 次；`NEEDS_GPIO=1` 时按需重启 GPIO 供电）。
-- **健康检查后台循环**（`health_check`，每 `HEALTH_CHECK_INTERVAL` 秒，默认 60s）：检查 `gpioset` 是否存活、功放 `0x01` 寄存器是否处于合法值（插耳机时 `0x00`、否则 `0x69`），异常则自动恢复；并在 PipeWire 会话就绪后补全音量保护。
+  - 拔掉耳机（`val=1`）→ 拉起 GPIO 供电（仅 `NEEDS_GPIO=1`）+ 恢复功放出声（**当前实现仅写 `0x01=0x69`**；❌旧的 `reinit_amp()` 使能寄存器回放、`unplug_volume_guard` 音量清零**未实装**）。
+- ❌ **`reinit_amp()` 带读回验证与重试（未实装/已废弃）**：当前 `set_amp()` 只写 `0x01` 并做读回+重试；"使能寄存器序列回放"已移除。
+- ❌ **健康检查后台循环 `health_check`（未实装/已废弃）**：当前脚本无 `health_check`；功放寄存器级自愈与音量保护补全均已移除（原因见本节顶部校正）。
 
 常用环境变量（覆盖自动探测）：`GPIOCHIP`、`GPIO_LINE`、`JACK_NUMID`、`I2C_BUS`、`SPK_VOL_NUMID`、`NEEDS_GPIO`、`POLL_INTERVAL`、`HEALTH_CHECK_INTERVAL`。
 
@@ -46,7 +51,14 @@
    ```bash
    sudo ./install.sh
    ```
-   该脚本会把 `huawei-speaker-mute.sh` 安装到 `/usr/local/bin/`（若不可写则回退到 `/opt/`），并启用 `huawei-speaker-mute.service`（开机自启、自动监听插拔）。本机当前安装路径为 `/opt/huawei-speaker-mute.sh`。
+   该脚本会把 `huawei-speaker-mute.sh` 安装到 `/usr/local/bin/`（若不可写则回退到 `/opt/`），并启用 `huawei-speaker-mute.service`（开机自启、自动监听插拔）。
+   **本机当前安装路径为 `/usr/local/bin/huawei-speaker-mute.sh`**（`/opt/huawei-speaker-mute.sh` 不存在）。
+
+   > ⚠️ **校正说明（2026-09-18）——旧文档误写"本机安装路径为 `/opt/...`"，原因如下：**
+   > ① 本机 `/usr` 是 **OSTree 只读 overlay**，早期据此**误以为 `/usr/local/bin` 也不可写**，文档写成"回退 `/opt`"；
+   > ② 但实测 **`/usr/local` 是独立可写的 ext4 挂载**（`/dev/nvme0n1p3 on /usr/local type ext4 (rw)`），所以 `install.sh` 判定其可写并装到 `/usr/local/bin`；
+   > ③ 旧服务模板 `ExecStart` 曾硬编码 `/opt`、而安装脚本的 sed 却匹配 `/usr/local/bin`，造成"服务实际跑的是 `/opt` 旧脚本"的 bug——该 bug 已修复（改为整行替换 `^ExecStart=.*` 并填入实际路径）。
+   > 实证：`systemctl cat huawei-speaker-mute.service`、运行进程、文件存在性三者均指向 `/usr/local/bin`。**以 `install.sh` 的实际输出为准。**
    安装程序会**先自动检测并安装运行依赖**：`i2c-tools`（`i2cset`/`i2cget`）、`alsa-utils`（`amixer`/`alsactl`）、`libgpiod`/`gpiod`（`gpioset`）、`python3`（**必需**，用于 DSDT 解析与 input event 监听）、`acpica-tools`（`iasl`）。`wpctl`/PipeWire 为可选项，缺失时仅跳过拔耳机音量保护，不影响核心静音功能。
 
    仓库另含 `tools/` 目录，存放排障用诊断脚本（`jack_watch.py`、`pure_poll.py`、`event_sync_test.py`、`reg_watch.py`），其运行产生的日志已被 `.gitignore` 忽略。

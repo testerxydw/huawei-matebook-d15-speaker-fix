@@ -159,7 +159,7 @@ PY
 - 检测源：扫描内核日志中 `sof.*ipc.*timeout` / `ipc failed` / `ASoC error (-110)`。
 - 通知频控：用 `/run/sof-wedge-notified`（重启即清空）做哨兵，保证**每次启动只通知一次**；用户手动重启后若再 wedge 会再次通知。
 - 通知方式：`notify-send`，需把通知发到**登录用户的 DBUS 会话**（服务多以 root 运行，必须显式指定 `DBUS_SESSION_BUS_ADDRESS`）。
-- 运行位置：挂进现有 `health_check` 循环（或独立低频循环），只读 dmesg，无副作用。
+- 运行位置：**独立的低频循环 `wedge_watchdog_loop`（每 30s）**，只读 dmesg，无副作用。**不做 `health_check`——该机制已废弃**（见 `AUDIO_SILENCE_ANALYSIS`）。
 
 ### `huawei-speaker-mute.sh` 已实现（**已落地**）
 ```bash
@@ -185,7 +185,7 @@ wedge_watchdog() {
             "检测到 SOF IPC 超时，音频已失效。请手动重启系统以恢复声音。"
     fi
 }
-# 在 health_check 循环里调用： wedge_watchdog
+# 由独立循环 wedge_watchdog_loop 每 30s 调用： wedge_watchdog
 ```
 - `dmesg` 受限时退化为 `journalctl -k -b 0` 或读 `/dev/kmsg`（需 root，服务通常满足）。
 - 该看门狗是**兜底**：若"方案 A 无 DMIC 拓扑"已把 wedge 防住，看门狗基本不会被触发。

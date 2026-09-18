@@ -4,6 +4,9 @@
 > 适用对象：`huawei-speaker-mute.sh`（当前约 728 行）+ `install.sh` + `tools/` 诊断脚本。
 > 参考日志：2026-08-17 的 `journalctl -u huawei-speaker-mute.service`（BoF-XX，`NEEDS_GPIO=0`，input event `/dev/input/event10` 为主监听通道）。
 
+> ⚠️ **文档校正（2026-09-18）**：本文基于**旧版（~728–856 行）脚本**；其中反复出现的 `health_check`、`reinit_amp`、`unplug_volume_guard`、防死亡 debounce、IRQ 停滞检测等**均已从当前脚本移除、不再实装**（当前脚本以 `huawei-speaker-mute.sh` 为准）。
+> 原因（用户实测）：这些机制**显著提高 jack 卡死概率**。因此本文涉及它们的 R2/R4/R5/R6 等**不应再据此实施**（仅作历史记录）。
+
 ---
 
 ## 0. 两次审计维度对照

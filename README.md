@@ -7,7 +7,7 @@
 ## 1. Background
 
 - The **speaker** is driven by the `HWSP0001` amplifier (I2C bus auto-detected at runtime, `i2c-3` on this board, addresses `0x58`/`0x5B`); the **headphone** uses the `ES8336` codec's independent path. They are independent.
-- `HWSP0001` has no Linux driver: the amplifier boots muted and must be enabled by replaying a set of I2C "enable" registers (`reinit_amp`).
+- `HWSP0001` has no Linux driver: the amplifier boots muted and must be enabled over I2C (⚠️ **the current script only writes the soft-mute register `0x01=0x69` to unmute**; the old `reinit_amp` enable-register replay is **NOT implemented** — see the correction in §2).
 - The amplifier provides a **soft-mute register `0x01`**:
   - Write `0x00` → **mutes the speaker only**; the headphone keeps playing (verified).
   - Write `0x69` → restores the speaker.
@@ -23,6 +23,11 @@
 
 ## 2. Specific Fix
 
+> ⚠️ **Documentation correction (2026-09-18) — the following are REMOVED / NOT implemented. Do NOT re-attempt:**
+> `health_check` (amp register self-heal), `reinit_amp` (amp enable-register replay), `unplug_volume_guard` (anti-pop volume protection), `notify_jack_dead` (jack-death alert), anti-death debounce, and IRQ-stall detection — **all were removed from the current script and are no longer implemented.**
+> **Reason (user-tested, multiple times):** these mechanisms **increase the script's interaction with kernel DAPM / the codec driver and its timing races, which markedly raises the jack-freeze probability.** After removal, jack freezing became rare and negligible.
+> **This section is kept for historical record only; do NOT re-implement from it.** The current script's actual behavior is defined by `huawei-speaker-mute.sh` and `doc/AUDIO_SILENCE_ANALYSIS.zh-CN.md`.
+
 The script `huawei-speaker-mute.sh` does the following at runtime (all in user space):
 
 - **DMI-based GPIO strategy** (`detect_dmi_gpio_needed`): sets `NEEDS_GPIO` from `product_name`. `BoF*` → `0` (do not touch GPIO); `BOD*`/`BOH*` → `1` (user space drives GPIO power). Overridable via the `NEEDS_GPIO` env var.
@@ -32,9 +37,9 @@ The script `huawei-speaker-mute.sh` does the following at runtime (all in user s
   3. Fallback: pure ALSA polling every 2 seconds.
 - **Soft-mute register switch** (`set_amp`):
   - Headphone inserted (`val=0`) → write `0x01=0x00`, muting only the speaker, headphone unaffected;
-  - Headphone removed (`val=1`) → raise GPIO power (only when `NEEDS_GPIO=1`) + `reinit_amp()` replays enable registers (`0x01=0x69` and the init sequence), and triggers `unplug_volume_guard` to zero the volume first (no pop).
-- **`reinit_amp()` with readback verification and retry**: after writing, it reads back `0x01` to confirm, retrying automatically (up to 3 times; restarting GPIO power when `NEEDS_GPIO=1`).
-- **Health-check background loop** (`health_check`, every `HEALTH_CHECK_INTERVAL` seconds, default 60s): checks whether `gpioset` is alive and whether the amplifier `0x01` register holds the expected value (`0x00` when inserted, else `0x69`), auto-recovering on anomaly; also completes volume protection once the PipeWire session becomes ready.
+  - Headphone removed (`val=1`) → raise GPIO power (only when `NEEDS_GPIO=1`) + restore speaker (the **current implementation only writes `0x01=0x69`**; ❌ the old `reinit_amp()` enable-register replay and `unplug_volume_guard` volume-zeroing are **NOT implemented**).
+- ❌ **`reinit_amp()` with readback verification and retry (NOT implemented / removed)**: the current `set_amp()` only writes `0x01` with readback+retry; the enable-register replay was removed.
+- ❌ **Health-check background loop `health_check` (NOT implemented / removed)**: the current script has no `health_check`; amp register self-heal and volume-protection completion were removed (see the correction at the top of this section).
 
 Common env vars (override auto-detection): `GPIOCHIP`, `GPIO_LINE`, `JACK_NUMID`, `I2C_BUS`, `SPK_VOL_NUMID`, `NEEDS_GPIO`, `POLL_INTERVAL`, `HEALTH_CHECK_INTERVAL`.
 
@@ -46,7 +51,14 @@ Common env vars (override auto-detection): `GPIOCHIP`, `GPIO_LINE`, `JACK_NUMID`
    ```bash
    sudo ./install.sh
    ```
-   This installs `huawei-speaker-mute.sh` to `/usr/local/bin/` (falls back to `/opt/` if not writable) and enables `huawei-speaker-mute.service` (auto-starts, auto-monitors plug/unplug). On this machine the installed path is `/opt/huawei-speaker-mute.sh`.
+   This installs `huawei-speaker-mute.sh` to `/usr/local/bin/` (falls back to `/opt/` if not writable) and enables `huawei-speaker-mute.service` (auto-starts, auto-monitors plug/unplug).
+   **On this machine the installed path is `/usr/local/bin/huawei-speaker-mute.sh`** (`/opt/huawei-speaker-mute.sh` does not exist).
+
+   > ⚠️ **Correction note (2026-09-18) — old docs wrongly said the installed path was `/opt/...`. Why:**
+   > (1) `/usr` here is a **read-only OSTree overlay**, and it was wrongly assumed that `/usr/local/bin` is therefore not writable (hence "fall back to `/opt`");
+   > (2) but in fact **`/usr/local` is a separate writable ext4 mount** (`/dev/nvme0n1p3 on /usr/local type ext4 (rw)`), so `install.sh` finds it writable and installs to `/usr/local/bin`;
+   > (3) the old service template hard-coded `ExecStart=/opt/...` while the installer's sed matched `/usr/local/bin`, causing a bug where the service actually ran the old `/opt` script — since fixed (whole-line `^ExecStart=.*` replacement with the real path).
+   > Verified: `systemctl cat huawei-speaker-mute.service`, the running process, and file existence all point to `/usr/local/bin`. **Trust `install.sh`'s actual output.**
    The installer **auto-detects and installs runtime dependencies first**: `i2c-tools` (`i2cset`/`i2cget`), `alsa-utils` (`amixer`/`alsactl`), `libgpiod`/`gpiod` (`gpioset`), `python3` (**required**, used for DSDT parsing and input-event monitoring), `acpica-tools` (`iasl`). `wpctl`/PipeWire is optional — if missing, only the unplug volume guard is skipped; the core mute function is unaffected.
 
    The repo also ships a `tools/` directory with diagnostic scripts (`jack_watch.py`, `pure_poll.py`, `event_sync_test.py`, `reg_watch.py`); their runtime logs are ignored via `.gitignore`.
