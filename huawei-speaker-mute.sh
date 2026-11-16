@@ -106,6 +106,43 @@ detect_alsa_card() {
 }
 ALSA_CARD=${ALSA_CARD:-$(detect_alsa_card)}
 
+# ---- 音频 profile / 默认 sink 切换 ----
+# 本机 UCM 把扬声器和耳机做成两个 profile。DDE 的自动端口切换在此 UCM 上会把
+# 已拔出的 Headphones 端口仍当成默认端口，并报 "Invalid card port name: [Out] Speaker"，
+# 导致拔耳机后停在 Headphones profile、Speaker Switch 关闭。因此由本脚本在插拔时
+# 直接切换 profile。服务以 root 运行，pactl 需转发到桌面用户的音频会话。
+PULSE_CARD=alsa_card.pci-0000_00_1f.3-platform-sof-essx8336
+HP_SINK=alsa_output.pci-0000_00_1f.3-platform-sof-essx8336.HiFi__Headphones__sink
+
+desktop_pulse() {
+    local p uid user
+    for p in /run/user/*; do
+        uid=${p##*/}
+        [ "$uid" -gt 0 ] 2>/dev/null || continue
+        [ -S "$p/pulse/native" ] || continue
+        user=$(id -nu "$uid" 2>/dev/null) || continue
+        runuser -u "$user" -- env XDG_RUNTIME_DIR="$p" \
+            PULSE_SERVER="unix:$p/pulse/native" "$@"
+        return $?
+    done
+    return 1
+}
+
+# 固定使用 Headphones profile：扬声器/耳机由 codec 的 Speaker/Headphone Switch
+# 决定。切换 Speaker profile 会触发 DDE/WirePlumber 反复回退默认 sink，故不做
+# profile 切换；这里只确保默认输出始终是模拟声卡（PCM0）。
+switch_profile() {
+    local i id
+    for i in 1 2 3 4 5 6; do
+        desktop_pulse pactl set-default-sink "$HP_SINK" >/dev/null 2>&1 && break
+        sleep 0.5
+    done
+    while read -r id; do
+        [ -n "$id" ] && desktop_pulse pactl move-sink-input "$id" "$HP_SINK" >/dev/null 2>&1
+    done < <(desktop_pulse pactl list short sink-inputs 2>/dev/null | awk '{print $1}')
+    return 0
+}
+
 # 控件存在性探测 + 设置。控件名固定为 'Differential Mux' / 'Digital Mic Mux'
 # （es8316 上即此名，其他编解码器若无此控件则 cget 失败、静默跳过）。
 set_hp_mic_route() {
@@ -131,6 +168,7 @@ set_hp_mic_route() {
 codec_set_output() {
     local spk hp
     if [ "$1" = "speaker" ]; then spk=on; hp=off; else spk=off; hp=on; fi
+    switch_profile "$1"
     amixer -c "$ALSA_CARD" cset name='Speaker Switch'   "$spk" >/dev/null 2>&1 || true
     amixer -c "$ALSA_CARD" cset name='Headphone Switch' "$hp"  >/dev/null 2>&1 || true
 }
@@ -248,6 +286,16 @@ set_amp "$_init_target" >/dev/null 2>&1
 set_hp_mic_route
 echo "[$(date '+%F %T')] 启动：I2C_BUS=$I2C_BUS  NEEDS_GPIO=$NEEDS_GPIO  INPUT=$JACK_INPUT_DEV  jack=$PREV  功放已对齐→$_init_target" >&2
 
+# 开机时桌面会话/PipeWire 可能尚未就绪：后台重试对齐 profile（最多约 60 秒）。
+_align_mode=headphone; [ "$PREV" = "on" ] || _align_mode=speaker
+(
+    for _i in $(seq 1 30); do
+        desktop_pulse pactl info >/dev/null 2>&1 || { sleep 2; continue; }
+        codec_set_output "$_align_mode"
+        break
+    done
+) &
+
 # 启动 wedge 看门狗（后台轮询，仅通知不重启）
 wedge_watchdog_loop & WEDGE_PID=$!
 
@@ -271,9 +319,11 @@ while read -r _marker state _rest; do
     sleep "$AMP_SETTLE_DELAY"
     if [ "$state" = "on" ]; then
         set_amp 0 && echo "[$(date '+%F %T')] 插耳机：扬声器静音 (功放=0x00)" >&2
+        codec_set_output headphone
         # 插耳机时强制校正差分路由，防御 PipeWire/UCM 在插拔瞬间重置
         set_hp_mic_route
     else
+        codec_set_output speaker
         set_amp 1 && echo "[$(date '+%F %T')] 拔耳机：扬声器出声 (功放=0x69)" >&2
     fi
     PREV="$state"
