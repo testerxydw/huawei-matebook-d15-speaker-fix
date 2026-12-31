@@ -90,11 +90,11 @@
 | 2026-12-31 | 耳机插着重启后无声，必须在 DDE 切扬声器再切回耳机才有声 | 冷启动后仅直接设置 codec 开关不足以让 PCM/DAPM 出声；DDE 切端口本质是切 UCM card profile 触发重配 | 开机且耳机已插入时执行一次 `Speaker → Headphones` profile 切换，再对齐开关/sink | `43dd69a` |
 | 2026-12-31 | 拔掉耳机后扬声器无声 | 本 boot es8316 IRQ 158 计数全 0，`EV_SW`/ALSA jack 卡在 `on`；脚本未收到拔出事件，功放仍为 `0x00`；codec `0x4F=0x24` 已反映拔出 | 启动优先读 `0x4F`；运行期监听并行每 1s 轮询 `0x4F` 作为 jack 旁路源 | `614d64e` |
 
-### 4.2 当前实测状态（2026-12-31 17:33 后）
-- 服务 `huawei-speaker-mute.service` active；脚本日志：启动读取 `jack=off`，功放对齐 `1`。
-- 当前耳机未插；`Speaker Switch=on`、`Headphone Switch=off`、功放 `0x58/0x5B 0x01=0x69`。
-- 当前 active profile 为 `HiFi (..., Speaker)`（DDE 手动切过/当前默认），默认 sink `HiFi__Speaker__sink`。
-- 当前 `amixer numid=27 Headphone Jack` 仍显示 `on`（内核 jack 状态未随 IRQ 更新），但 `0x4F=0x24` 正确显示未插入；脚本以 `0x4F` 为准。
+### 4.2 当前实测状态（2026-12-31 17:45 最新）
+- 服务 `huawei-speaker-mute.service` active；17:42–17:45 连续多次拔插均正常联动（日志每次都有 `插耳机→0x00` / `拔耳机→0x69` 及耳机麦路由设置）。
+- 当前耳机已插入（带麦，codec `0x4F=0x22`）；`Speaker Switch=off`、`Headphone Switch=on`、功放 `0x58/0x5B 0x01=0x00`。
+- 当前 active profile 为 `HiFi (..., Headphones)`，默认 sink 为 `HiFi__Headphones__sink`。
+- 插拔活动后 IRQ 158 计数从 0 变为 `12`，说明该 IRQ 并非永久坏死，可处于“开机后一直不触发→后续插拔/操作后恢复”的状态；codec `0x4F` 轮询仍保留为兜底。
 
 ### 4.3 长期有效性判断（2026-12-31）
 - **当前环境**：两项修复对当前机器、当前内核 `7.3.0`、当前 UCM/PipeWire/DDE 组合有效，长期可用性较高。
@@ -183,6 +183,12 @@ sudo journalctl -b -t daemon/audio --no-pager | tail -80
 - 修复：`614d64e` 增加 codec `0x4F` 读取与 1Hz 轮询兜底，启动初始状态优先 codec。
 - 验证：安装并重启服务后日志 `jack=off`、功放对齐 `1`；`status` 显示功放 `0x69`、`Speaker Switch=on`、`Headphone Switch=off`，默认 sink 为 Speaker。
 - 状态：已恢复扬声器出声；待后续插拔与长时间运行验证。
+
+### 2026-12-31 — 多次拔插验证（基本正常，继续观察）
+- 验证：17:42–17:45 用户连续拔插多轮；服务日志每次均记录插入（功放 `0x00`、耳机麦路由 `lin2-rin2`）与拔出（功放 `0x69`）；`status` 与当前 `0x4F`/开关/profile/default sink 一致。
+- IRQ 计数：本 boot 初期为 0，多次拔插后 IRQ 158 计数变为 `12`，说明 IRQ 路径可自行恢复；codec `0x4F` 轮询兜底仍需保留。
+- 结论：当前开机对齐 + codec `0x4F` 兜底组合在多次插拔中基本正常。
+- 后续观察：继续观察长时间运行、S3 休眠唤醒、SOF IPC timeout、codec deep-shutdown 冻结 `0x4F` 等场景；若复发按 §5 取证并追加到本节末尾。
 
 ### 模板（以后按此追加）
 ```
