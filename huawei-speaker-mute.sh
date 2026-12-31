@@ -110,7 +110,8 @@ ALSA_CARD=${ALSA_CARD:-$(detect_alsa_card)}
 # 本机 UCM 把扬声器和耳机做成两个 profile。DDE 的自动端口切换在此 UCM 上会把
 # 已拔出的 Headphones 端口仍当成默认端口，并报 "Invalid card port name: [Out] Speaker"，
 # 导致拔耳机后停在 Headphones profile、Speaker Switch 关闭。因此由本脚本在插拔时
-# 直接切换 profile。服务以 root 运行，pactl 需转发到桌面用户的音频会话。
+# 直接设置 codec 开关与默认 sink（运行期不切 profile）。服务以 root 运行，pactl 需
+# 转发到桌面用户的音频会话。
 PULSE_CARD=alsa_card.pci-0000_00_1f.3-platform-sof-essx8336
 HP_SINK=alsa_output.pci-0000_00_1f.3-platform-sof-essx8336.HiFi__Headphones__sink
 
@@ -129,17 +130,51 @@ desktop_pulse() {
 }
 
 # 固定使用 Headphones profile：扬声器/耳机由 codec 的 Speaker/Headphone Switch
-# 决定。切换 Speaker profile 会触发 DDE/WirePlumber 反复回退默认 sink，故不做
-# profile 切换；这里只确保默认输出始终是模拟声卡（PCM0）。
+# 决定。运行期不做 profile 切换，避免 DDE/WirePlumber 反复回退默认 sink；这里只
+# 确保默认输出始终是模拟声卡（PCM0）。
 switch_profile() {
     local i id
-    for i in 1 2 3 4 5 6; do
+    for i in 1 2 3 4 5 6 7 8 9 10; do
         desktop_pulse pactl set-default-sink "$HP_SINK" >/dev/null 2>&1 && break
-        sleep 0.5
+        sleep 0.3
     done
     while read -r id; do
         [ -n "$id" ] && desktop_pulse pactl move-sink-input "$id" "$HP_SINK" >/dev/null 2>&1
     done < <(desktop_pulse pactl list short sink-inputs 2>/dev/null | awk '{print $1}')
+    return 0
+}
+
+# 读取 UCM 生成的卡片 profile 名（按关键字匹配 Headphones / Speaker）。
+get_card_profile() {
+    desktop_pulse env LC_ALL=C pactl list cards 2>/dev/null \
+        | sed -n 's/^\t\t\(HiFi[^:]*\): .*/\1/p' \
+        | grep -F "$1" | head -n 1
+}
+
+get_active_profile() {
+    desktop_pulse env LC_ALL=C pactl list cards 2>/dev/null \
+        | sed -n 's/^\tActive Profile: //p' | head -n 1
+}
+
+# 开机且耳机已插入时，复现 DDE 的“切扬声器→切回耳机”动作。
+# 实测仅直接 cset Headphone/Speaker Switch 时，冷启动后耳机无声，必须在桌面里
+# 切一次输出（本质是切换 UCM card profile，触发 PCM/DAPM 重新配置）才有声。
+# 仅在开机对齐阶段调用（此时尚无音频流），避免运行期插拔打断播放。
+cycle_headphone_profile() {
+    local hp_prof spk_prof cur i
+    hp_prof=$(get_card_profile Headphones)
+    [ -n "$hp_prof" ] || return 1
+    spk_prof=$(get_card_profile Speaker)
+    cur=$(get_active_profile)
+    if [ -n "$spk_prof" ] && [ "$cur" != "$spk_prof" ]; then
+        desktop_pulse pactl set-card-profile "$PULSE_CARD" "$spk_prof" >/dev/null 2>&1 || true
+        sleep 0.7
+    fi
+    desktop_pulse pactl set-card-profile "$PULSE_CARD" "$hp_prof" >/dev/null 2>&1 || return 1
+    for i in $(seq 1 20); do
+        desktop_pulse pactl list short sinks 2>/dev/null | awk '{print $2}' | grep -qx "$HP_SINK" && break
+        sleep 0.3
+    done
     return 0
 }
 
@@ -287,13 +322,31 @@ set_hp_mic_route
 echo "[$(date '+%F %T')] 启动：I2C_BUS=$I2C_BUS  NEEDS_GPIO=$NEEDS_GPIO  INPUT=$JACK_INPUT_DEV  jack=$PREV  功放已对齐→$_init_target" >&2
 
 # 开机时桌面会话/PipeWire 可能尚未就绪：后台重试对齐 profile（最多约 60 秒）。
-_align_mode=headphone; [ "$PREV" = "on" ] || _align_mode=speaker
+# 若开机时耳机已插入，还需等卡片/桌面会话就绪后做一次 Speaker→Headphones 的
+# profile 切换，复现桌面手动切换才能让耳机出声的已知有效路径。
 (
+    _ready=0
     for _i in $(seq 1 30); do
-        desktop_pulse pactl info >/dev/null 2>&1 || { sleep 2; continue; }
-        codec_set_output "$_align_mode"
-        break
+        if desktop_pulse pactl info >/dev/null 2>&1 \
+           && [ -n "$(get_card_profile Headphones)" ]; then
+            _ready=1; break
+        fi
+        sleep 2
     done
+    [ "$_ready" = 1 ] || exit 0
+    # 给 DDE（dde-session-daemon）留出恢复卡片配置的时间，避免与其竞争
+    sleep 2
+    _align_mode=headphone; [ "$(read_initial_jack_state)" = "on" ] || _align_mode=speaker
+    if [ "$_align_mode" = "headphone" ]; then
+        if cycle_headphone_profile; then
+            echo "[$(date '+%F %T')] 开机耳机已插入：已切换 Speaker→Headphones profile 重新对齐输出" >&2
+        else
+            echo "[$(date '+%F %T')] 警告：开机 profile 切换失败，退回直接设置开关" >&2
+        fi
+        set_hp_mic_route
+    fi
+    codec_set_output "$_align_mode"
+    echo "[$(date '+%F %T')] 开机输出对齐完成：$_align_mode" >&2
 ) &
 
 # 启动 wedge 看门狗（后台轮询，仅通知不重启）
