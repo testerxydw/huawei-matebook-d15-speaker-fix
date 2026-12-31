@@ -10,7 +10,7 @@
 - **系统 /usr 只读（ostree/不可变风格）**：`/usr/share/alsa/ucm2` 等 /usr 下路径不可写（install.sh 编辑 UCM 时报 "只读文件系统"）。因此 UCM 文件级修正无法持久化，耳机麦路由只能靠运行期 `huawei-speaker-mute.sh` 的 `set_hp_mic_route()` 兜底；但 `/etc` 可写，`/etc/modprobe.d/sof-es8336-nodmic.conf`（拓扑参数）可正常落地，重启生效。
 - **⚠️ 但 `/usr/local` 是独立可写挂载**：`mount` 显示 `/usr` 是只读 overlay，而 **`/dev/nvme0n1p3 on /usr/local type ext4 (rw)`** → `/usr/local/bin` **可写**。故本机脚本实际装到 **`/usr/local/bin/huawei-speaker-mute.sh`**（**不是 `/opt`**；`/opt/huawei-speaker-mute.sh` 不存在）。`install.sh` 仅在 `/usr/local/bin` 不可写时才回退 `/opt`。旧文档/服务模板注释误写 `/opt` 已校正（2026-09-18）。
 - **🚫 禁止强制无 DMIC 拓扑（实测会毁音频）**：用 `snd_sof.tplg_filename=sof-adl-es8336-ssp0.tplg` 去掉 DMIC 后，开机"没有音频设备"。机制：卡片 `alsa.components` 仍含 `cfg-dmics:2`（来自 NHLT，与拓扑无关），UCM 的 HiFi verb 仍引用 `hw:0,1`，而无 DMIC 拓扑已无 `hw:0,1` → HiFi profile 丢失，`pactl` 只剩 `off`/`pro-audio`，WirePlumber 只剩 `null-sink`。但 ALSA 层 `aplay -D hw:0,0` 其实正常。**结论：无 DMIC 拓扑与仍广播 DMIC 的 NHLT/UCM 不兼容，此路不通。** install.sh 中该项已改为默认关闭（仅 `FORCE_NODMIC_TOPO=1` 才应用）。回滚：`sudo rm /etc/modprobe.d/sof-es8336-nodmic.conf` + 重启。
-- **文档已整理进 `doc/`**：FORUM_POST / JACK_RECOVERY_DESIGN / REFACTOR_PLAN / HEADSET_MIC_ROUTING / UCM_AUDIT_2026-09-10 / DEPLOY_AUDIO_HARDENING / **AUDIO_SILENCE_ANALYSIS（失声分析与方案）**。刻意不提交 `kernel/backup/*`。
+- **文档已整理进 `doc/`**：FORUM_POST / JACK_RECOVERY_DESIGN / REFACTOR_PLAN / HEADSET_MIC_ROUTING / UCM_AUDIT_2026-09-10 / DEPLOY_AUDIO_HARDENING / **AUDIO_SILENCE_ANALYSIS（失声分析与方案）** / **AUDIO_ONGOING_ANALYSIS（持续分析 Living Document，后续音频问题统一追加到此）**。刻意不提交 `kernel/backup/*`。
 - **HWSP0001 扬声器功放**：I2C 总线 4、地址 `0x58`/`0x5B`，**只驱动扬声器**（耳机走 ES8336 独立路径）。软静音寄存器 `0x01`：写 `0x00` = **仅静音扬声器**（耳机照常响），写 `0x69` = 恢复。这是本项目用户空间修复的核心。
 - **gpio-81（ESSX GpioInt）电平恒定**：是脉冲/边沿中断线，**不能**用电平做插拔检测（2026-07-27 与 2026-09-10 两次实测均恒定）。
 - **codec 寄存器 `0x4F` 可作 jack 状态源**：经 regmap debugfs 读（`/sys/kernel/debug/regmap/i2c-ESSX8336:00/registers`，走 regmap 锁、安全、无需裸 i2cget）——插入 `0x20`、拔出 `0x24`、带麦 `0x22`。注意：codec deep-shutdown 时该值也会冻结。
@@ -33,5 +33,5 @@
 - 移植条件：功放 I2C 可达且有软静音寄存器；耳机路径独立于功放；存在可监听的插拔源。
 
 ## 用户环境
-- 用户 dp25；系统滚动内核 6.18.48；git 双远端 gitee(xiyidaiwa) / github(testerxydw)。
+- 用户 dp25；系统滚动内核（2026-12-31 实测已为 7.3.0-amd64-desktop-rolling，历史文档多为 6.18.48，旧 6.18 模块不兼容勿部署）；git 双远端 gitee(xiyidaiwa) / github(testerxydw)。
 - 部署路径：脚本装到 `/usr/local/bin/huawei-speaker-mute.sh`，服务 `/etc/systemd/system/huawei-speaker-mute.service`。
